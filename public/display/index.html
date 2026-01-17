@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PA 系统播放端</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000;
+            color: #fff;
+            font-family: "Microsoft YaHei", sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+        #content-display {
+            font-size: 5rem;
+            text-align: center;
+            padding: 20px;
+            word-wrap: break-word;
+            max-width: 90%;
+        }
+        #status-bar {
+            position: absolute;
+            bottom: 10px;
+            right: 10px;
+            font-size: 1rem;
+            color: #666;
+        }
+        #emergency-indicator {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background-color: red;
+            color: white;
+            padding: 10px 40px;
+            font-weight: bold;
+            font-size: 2rem;
+            display: none;
+            border-radius: 10px;
+            animation: blink 1s infinite;
+        }
+        @keyframes blink {
+            0% { opacity: 1; }
+            50% { opacity: 0; }
+            100% { opacity: 1; }
+        }
+        audio {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="emergency-indicator">紧急广播</div>
+    <div id="content-display">等待指令...</div>
+    <div id="status-bar">未连接</div>
+
+    <audio id="audio-player"></audio>
+    <audio id="webrtc-audio" autoplay></audio>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+        const socket = io();
+        const contentDisplay = document.getElementById('content-display');
+        const statusBar = document.getElementById('status-bar');
+        const emergencyIndicator = document.getElementById('emergency-indicator');
+        const audioPlayer = document.getElementById('audio-player');
+        const webrtcAudio = document.getElementById('webrtc-audio');
+
+        let currentPriority = 0; // 0: normal, 1: emergency
+        let ttsSynth = window.speechSynthesis;
+        let peerConnection = null;
+        let previousState = null;
+
+        const config = {
+            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+        };
+
+        socket.on('connect', () => {
+            statusBar.innerText = '已连接: ' + socket.id;
+            socket.emit('register', { type: 'display', name: localStorage.getItem('deviceName') || '' });
+        });
+
+        socket.on('disconnect', () => {
+            statusBar.innerText = '连接已断开';
+        });
+
+        socket.on('play_content', (data) => {
+            const { type, content, options } = data;
+            const isEmergency = options && options.emergency;
+
+            if (isEmergency) {
+                // Save state before emergency
+                previousState = {
+                    content: contentDisplay.innerText,
+                    type: statusBar.innerText.split(':')[0],
+                    audioSrc: audioPlayer.src,
+                    audioTime: audioPlayer.currentTime,
+                    isPlaying: !audioPlayer.paused
+                };
+                currentPriority = 1;
+                emergencyIndicator.style.display = 'block';
+                stopAll();
+            } else if (currentPriority === 1) {
+                // If currently in emergency, ignore normal broadcasts
+                return;
+            }
+
+            switch (type) {
+                case 'tts':
+                    playTTS(content, options);
+                    break;
+                case 'audio':
+                    playAudio(content, options);
+                    break;
+                case 'text':
+                    displayText(content, options);
+                    break;
+                case 'stop':
+                    stopAll();
+                    if (isEmergency) {
+                        currentPriority = 0;
+                        emergencyIndicator.style.display = 'none';
+                        if (confirm("紧急广播已结束，是否恢复之前的播放内容？")) {
+                            recoverState();
+                        }
+                    }
+                    break;
+            }
+
+            updateStatus(type + ': ' + (content.length > 20 ? content.substring(0, 20) + '...' : content));
+        });
+
+        function playTTS(text, options) {
+            contentDisplay.innerText = text;
+            const utterance = new SpeechSynthesisUtterance(text);
+            if (options) {
+                utterance.rate = options.rate || 1;
+                utterance.volume = options.volume || 1;
+                utterance.pitch = options.pitch || 1;
+            }
+            utterance.onend = () => {
+                if (currentPriority === 0) {
+                    // Reset text if not emergency
+                    // contentDisplay.innerText = '空闲';
+                }
+                updateStatus('空闲');
+            };
+            ttsSynth.cancel();
+            ttsSynth.speak(utterance);
+        }
+
+        function playAudio(filename, options) {
+            contentDisplay.innerText = "播放音频: " + filename;
+            audioPlayer.src = '/uploads/' + filename;
+            audioPlayer.volume = options && options.volume !== undefined ? options.volume : 1;
+            audioPlayer.play();
+            audioPlayer.onended = () => {
+                updateStatus('空闲');
+            };
+        }
+
+        function displayText(text, options) {
+            contentDisplay.innerText = text;
+            if (options && options.duration) {
+                setTimeout(() => {
+                    if (contentDisplay.innerText === text) {
+                        contentDisplay.innerText = '空闲';
+                        updateStatus('空闲');
+                    }
+                }, options.duration * 1000);
+            }
+        }
+
+        function stopAll() {
+            ttsSynth.cancel();
+            audioPlayer.pause();
+            // Don't reset currentTime if we want to resume?
+            // Actually, for simplicity, let's just stop.
+            if (peerConnection) {
+                peerConnection.close();
+                peerConnection = null;
+            }
+            contentDisplay.innerText = '停止播放';
+            updateStatus('空闲');
+        }
+
+        function recoverState() {
+            if (!previousState) return;
+            if (previousState.type === 'audio' && previousState.isPlaying) {
+                audioPlayer.src = previousState.audioSrc;
+                audioPlayer.currentTime = previousState.audioTime;
+                audioPlayer.play();
+                contentDisplay.innerText = previousState.content;
+            } else if (previousState.type === 'text' || previousState.type === 'tts') {
+                contentDisplay.innerText = previousState.content;
+            }
+            updateStatus('已恢复');
+            previousState = null;
+        }
+
+        function updateStatus(content) {
+            socket.emit('status_feedback', {
+                currentContent: content,
+                volume: audioPlayer.volume // basic feedback
+            });
+        }
+
+        // WebRTC Logic
+        socket.on('ptt_start', (data) => {
+            contentDisplay.innerText = "正在接收实时语音...";
+            emergencyIndicator.innerText = "实时语音喊话";
+            emergencyIndicator.style.backgroundColor = "blue";
+            emergencyIndicator.style.display = "block";
+            stopAll();
+        });
+
+        socket.on('ptt_stop', () => {
+            contentDisplay.innerText = "实时语音结束";
+            emergencyIndicator.innerText = "紧急广播";
+            emergencyIndicator.style.backgroundColor = "red";
+            emergencyIndicator.style.display = "none";
+            stopAll();
+        });
+
+        socket.on('webrtc_offer', async (data) => {
+            const { from, offer } = data;
+
+            peerConnection = new RTCPeerConnection(config);
+
+            peerConnection.ontrack = (event) => {
+                webrtcAudio.srcObject = event.streams[0];
+            };
+
+            peerConnection.onicecandidate = (event) => {
+                if (event.candidate) {
+                    socket.emit('webrtc_ice_candidate', { targetId: from, candidate: event.candidate });
+                }
+            };
+
+            await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+            const answer = await peerConnection.createAnswer();
+            await peerConnection.setLocalDescription(answer);
+
+            socket.emit('webrtc_answer', { targetId: from, answer });
+        });
+
+        socket.on('webrtc_ice_candidate', async (data) => {
+            const { candidate } = data;
+            if (peerConnection) {
+                await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+            }
+        });
+
+        // Click anywhere to enable audio (browsers block auto-playing audio)
+        document.body.addEventListener('click', () => {
+            const utterance = new SpeechSynthesisUtterance('系统就绪');
+            utterance.volume = 0;
+            ttsSynth.speak(utterance);
+            console.log("Audio enabled");
+        }, { once: true });
+
+    </script>
+</body>
+</html>
